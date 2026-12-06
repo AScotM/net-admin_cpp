@@ -1,4 +1,8 @@
 #include <algorithm>
+#include <bit>
+#include <deque>
+#include <sys/ioctl.h>
+#include <cctype>
 #include <filesystem>
 #include <map>
 #include <set>
@@ -48,18 +52,6 @@ constexpr std::string_view GREY = "\033[1;30m";
 
 std::atomic<bool> running{true};
 
-enum class Protocol {
-    TCP,
-    TCP6,
-    ALL
-};
-
-enum class OutputFormat {
-    TABLE,
-    JSON,
-    JSONL
-};
-
 struct Connection {
     std::string protocol;
     std::string state;
@@ -69,17 +61,6 @@ struct Connection {
     std::uint16_t peer_port{};
     std::uint32_t uid{};
     std::uint64_t inode{};
-};
-
-struct Options {
-    bool once{false};
-    bool no_color{false};
-    int interval{2};
-    Protocol protocol{Protocol::ALL};
-    OutputFormat format{OutputFormat::TABLE};
-    std::optional<std::string> filter_state;
-    std::optional<std::string> filter_ip;
-    std::optional<std::uint16_t> filter_port;
 };
 
 const std::unordered_map<std::string, std::string> TCP_STATES{
@@ -169,7 +150,7 @@ std::uint64_t parse_unsigned(
     }
 }
 
-std::uint16_t parse_hex_port(const std::string& value) {
+[[maybe_unused]] std::uint16_t parse_hex_port(const std::string& value) {
     const auto port = parse_unsigned(value, 16, "port");
 
     if (port > std::numeric_limits<std::uint16_t>::max()) {
@@ -193,7 +174,7 @@ std::string parse_ipv4(const std::string& hex_ip) {
             "IPv4 byte"
         );
 
-        bytes[3 - i] = static_cast<unsigned char>(byte);
+        bytes[std::endian::native == std::endian::little ? 3 - i : i] = static_cast<unsigned char>(byte);
     }
 
     char buffer[INET_ADDRSTRLEN]{};
@@ -227,7 +208,7 @@ std::string parse_ipv6(const std::string& hex_ip) {
 
         for (std::size_t byte = 0; byte < 4; ++byte) {
             const std::size_t source =
-                offset + (3 - byte) * 2;
+                offset + (std::endian::native == std::endian::little ? 3 - byte : byte) * 2;
 
             bytes[word * 4 + byte] =
                 static_cast<unsigned char>(
@@ -269,7 +250,7 @@ std::string state_from_hex(const std::string& value) {
     return iterator->second;
 }
 
-bool valid_tcp_state(const std::string& state) {
+[[maybe_unused]] bool valid_tcp_state(const std::string& state) {
     return std::any_of(
         TCP_STATES.begin(),
         TCP_STATES.end(),
@@ -341,7 +322,7 @@ std::string json_escape(const std::string& value) {
     return output.str();
 }
 
-std::string connection_to_json(const Connection& connection) {
+[[maybe_unused]] std::string connection_to_json(const Connection& connection) {
     std::ostringstream output;
 
     output
@@ -383,702 +364,6 @@ std::string endpoint(
     }
 
     return address + ":" + std::to_string(port);
-}
-
-std::string color_for_state(const std::string& state) {
-    if (state == "ESTABLISHED") {
-        return std::string(GREEN);
-    }
-
-    if (
-        state == "SYN_SENT" ||
-        state == "SYN_RECV" ||
-        state == "CLOSE"
-    ) {
-        return std::string(RED);
-    }
-
-    if (state == "LISTEN") {
-        return std::string(YELLOW);
-    }
-
-    return std::string(RESET);
-}
-
-bool connection_matches(
-    const Connection& connection,
-    const Options& options
-) {
-    if (
-        options.filter_state &&
-        connection.state != *options.filter_state
-    ) {
-        return false;
-    }
-
-    if (
-        options.filter_ip &&
-        connection.local_address != *options.filter_ip &&
-        connection.peer_address != *options.filter_ip
-    ) {
-        return false;
-    }
-
-    if (
-        options.filter_port &&
-        connection.local_port != *options.filter_port &&
-        connection.peer_port != *options.filter_port
-    ) {
-        return false;
-    }
-
-    return true;
-}
-
-std::vector<Connection> read_tcp_file(
-    const std::string& protocol,
-    const Options& options
-) {
-    const std::string path = "/proc/net/" + protocol;
-
-    std::ifstream file(path);
-
-    if (!file) {
-        throw std::runtime_error(
-            "Cannot open " + path
-        );
-    }
-
-    std::vector<Connection> connections;
-    std::string line;
-
-    std::getline(file, line);
-
-    while (std::getline(file, line)) {
-        std::istringstream input(line);
-        std::vector<std::string> fields;
-        std::string field;
-
-        while (input >> field) {
-            fields.push_back(field);
-        }
-
-        if (fields.size() < 10) {
-            continue;
-        }
-
-        const auto local_parts = split(fields[1], ':');
-        const auto peer_parts = split(fields[2], ':');
-
-        if (
-            local_parts.size() != 2 ||
-            peer_parts.size() != 2
-        ) {
-            continue;
-        }
-
-        try {
-            Connection connection;
-
-            connection.protocol = protocol;
-            connection.state =
-                state_from_hex(fields[3]);
-
-            connection.local_port =
-                parse_hex_port(local_parts[1]);
-
-            connection.peer_port =
-                parse_hex_port(peer_parts[1]);
-
-            if (protocol == "tcp6") {
-                connection.local_address =
-                    parse_ipv6(local_parts[0]);
-
-                connection.peer_address =
-                    parse_ipv6(peer_parts[0]);
-            } else {
-                connection.local_address =
-                    parse_ipv4(local_parts[0]);
-
-                connection.peer_address =
-                    parse_ipv4(peer_parts[0]);
-            }
-
-            const auto uid =
-                parse_unsigned(fields[7], 10, "UID");
-
-            if (
-                uid >
-                std::numeric_limits<std::uint32_t>::max()
-            ) {
-                continue;
-            }
-
-            connection.uid =
-                static_cast<std::uint32_t>(uid);
-
-            connection.inode =
-                parse_unsigned(fields[9], 10, "inode");
-
-            if (connection_matches(connection, options)) {
-                connections.push_back(
-                    std::move(connection)
-                );
-            }
-        } catch (const std::exception&) {
-            continue;
-        }
-    }
-
-    return connections;
-}
-
-std::vector<Connection> read_connections(
-    const Options& options
-) {
-    std::vector<Connection> connections;
-
-    auto append = [&connections](
-        std::vector<Connection> source
-    ) {
-        connections.insert(
-            connections.end(),
-            std::make_move_iterator(source.begin()),
-            std::make_move_iterator(source.end())
-        );
-    };
-
-    if (
-        options.protocol == Protocol::TCP ||
-        options.protocol == Protocol::ALL
-    ) {
-        append(read_tcp_file("tcp", options));
-    }
-
-    if (
-        options.protocol == Protocol::TCP6 ||
-        options.protocol == Protocol::ALL
-    ) {
-        append(read_tcp_file("tcp6", options));
-    }
-
-    std::sort(
-        connections.begin(),
-        connections.end(),
-        [](const Connection& left, const Connection& right) {
-            if (left.state != right.state) {
-                return left.state < right.state;
-            }
-
-            if (left.local_address != right.local_address) {
-                return left.local_address <
-                       right.local_address;
-            }
-
-            if (left.local_port != right.local_port) {
-                return left.local_port <
-                       right.local_port;
-            }
-
-            if (left.peer_address != right.peer_address) {
-                return left.peer_address <
-                       right.peer_address;
-            }
-
-            return left.peer_port < right.peer_port;
-        }
-    );
-
-    return connections;
-}
-
-void display_table(
-    const std::vector<Connection>& connections,
-    bool color
-) {
-    const std::string current_timestamp = timestamp();
-
-    if (color) {
-        std::cout << CYAN;
-    }
-
-    std::cout << "Timestamp: " << current_timestamp;
-
-    if (color) {
-        std::cout << RESET;
-    }
-
-    std::cout << '\n';
-
-    if (color) {
-        std::cout << BLUE;
-    }
-
-    std::cout
-        << std::left
-        << std::setw(7) << "Netid"
-        << std::setw(14) << "State"
-        << std::setw(44) << "Local Address:Port"
-        << std::setw(44) << "Peer Address:Port"
-        << std::setw(10) << "UID"
-        << "Inode";
-
-    if (color) {
-        std::cout << RESET;
-    }
-
-    std::cout << '\n';
-
-    if (color) {
-        std::cout << GREY;
-    }
-
-    std::cout << std::string(135, '=');
-
-    if (color) {
-        std::cout << RESET;
-    }
-
-    std::cout << '\n';
-
-    for (const auto& connection : connections) {
-        const auto local = endpoint(
-            connection.local_address,
-            connection.local_port
-        );
-
-        const auto peer = endpoint(
-            connection.peer_address,
-            connection.peer_port
-        );
-
-        std::cout
-            << std::left
-            << std::setw(7)
-            << connection.protocol;
-
-        if (color) {
-            std::cout << color_for_state(
-                connection.state
-            );
-        }
-
-        std::cout
-            << std::setw(14)
-            << connection.state;
-
-        if (color) {
-            std::cout << RESET;
-        }
-
-        std::cout
-            << std::setw(44)
-            << local
-            << std::setw(44)
-            << peer
-            << std::setw(10)
-            << connection.uid
-            << connection.inode
-            << '\n';
-    }
-
-    std::unordered_map<std::string, std::size_t> counts;
-
-    for (const auto& connection : connections) {
-        ++counts[connection.state];
-    }
-
-    std::cout << '\n';
-    std::cout << "Total: " << connections.size();
-
-    if (!counts.empty()) {
-        std::vector<std::pair<std::string, std::size_t>>
-            sorted_counts(
-                counts.begin(),
-                counts.end()
-            );
-
-        std::sort(
-            sorted_counts.begin(),
-            sorted_counts.end()
-        );
-
-        std::cout << " | ";
-
-        for (std::size_t i = 0; i < sorted_counts.size(); ++i) {
-            if (i > 0) {
-                std::cout << ", ";
-            }
-
-            std::cout
-                << sorted_counts[i].first
-                << ": "
-                << sorted_counts[i].second;
-        }
-    }
-
-    std::cout << '\n';
-}
-
-void display_json(
-    const std::vector<Connection>& connections
-) {
-    std::cout
-        << "{"
-        << "\"timestamp\":\""
-        << json_escape(timestamp())
-        << "\","
-        << "\"count\":"
-        << connections.size()
-        << ","
-        << "\"connections\":[";
-
-    for (std::size_t i = 0; i < connections.size(); ++i) {
-        if (i > 0) {
-            std::cout << ',';
-        }
-
-        std::cout << connection_to_json(
-            connections[i]
-        );
-    }
-
-    std::cout << "]}\n";
-}
-
-void display_jsonl(
-    const std::vector<Connection>& connections
-) {
-    const auto current_timestamp = timestamp();
-
-    for (const auto& connection : connections) {
-        std::cout
-            << "{"
-            << "\"timestamp\":\""
-            << json_escape(current_timestamp)
-            << "\","
-            << "\"connection\":"
-            << connection_to_json(connection)
-            << "}\n";
-    }
-}
-
-void display_connections(
-    const std::vector<Connection>& connections,
-    const Options& options
-) {
-    const bool color =
-        !options.no_color &&
-        options.format == OutputFormat::TABLE &&
-        isatty(STDOUT_FILENO);
-
-    switch (options.format) {
-        case OutputFormat::TABLE:
-            display_table(connections, color);
-            break;
-        case OutputFormat::JSON:
-            display_json(connections);
-            break;
-        case OutputFormat::JSONL:
-            display_jsonl(connections);
-            break;
-    }
-
-    std::cout.flush();
-}
-
-void sleep_interruptibly(int seconds) {
-    constexpr auto step =
-        std::chrono::milliseconds(100);
-
-    const auto deadline =
-        std::chrono::steady_clock::now() +
-        std::chrono::seconds(seconds);
-
-    while (
-        running.load(std::memory_order_relaxed) &&
-        std::chrono::steady_clock::now() < deadline
-    ) {
-        const auto remaining =
-            deadline - std::chrono::steady_clock::now();
-
-        std::this_thread::sleep_for(
-            std::min(
-                step,
-                std::chrono::duration_cast<
-                    std::chrono::milliseconds
-                >(remaining)
-            )
-        );
-    }
-}
-
-void run(const Options& options) {
-    while (running.load(std::memory_order_relaxed)) {
-        const auto connections =
-            read_connections(options);
-
-        display_connections(
-            connections,
-            options
-        );
-
-        if (options.once) {
-            break;
-        }
-
-        sleep_interruptibly(options.interval);
-    }
-}
-
-std::string require_value(
-    int argc,
-    char* argv[],
-    int& index,
-    const std::string& option
-) {
-    if (index + 1 >= argc) {
-        throw std::runtime_error(
-            "Missing value for " + option
-        );
-    }
-
-    return argv[++index];
-}
-
-int parse_positive_int(
-    const std::string& value,
-    const std::string& name
-) {
-    const auto parsed =
-        parse_unsigned(value, 10, name);
-
-    if (
-        parsed == 0 ||
-        parsed >
-        static_cast<std::uint64_t>(
-            std::numeric_limits<int>::max()
-        )
-    ) {
-        throw std::runtime_error(
-            name + " must be a positive integer"
-        );
-    }
-
-    return static_cast<int>(parsed);
-}
-
-std::uint16_t parse_cli_port(
-    const std::string& value
-) {
-    const auto parsed =
-        parse_unsigned(value, 10, "port");
-
-    if (
-        parsed >
-        std::numeric_limits<std::uint16_t>::max()
-    ) {
-        throw std::runtime_error(
-            "Port must be between 0 and 65535"
-        );
-    }
-
-    return static_cast<std::uint16_t>(parsed);
-}
-
-Protocol parse_protocol(std::string value) {
-    value = lowercase(std::move(value));
-
-    if (value == "tcp") {
-        return Protocol::TCP;
-    }
-
-    if (value == "tcp6") {
-        return Protocol::TCP6;
-    }
-
-    if (value == "all") {
-        return Protocol::ALL;
-    }
-
-    throw std::runtime_error(
-        "Protocol must be tcp, tcp6, or all"
-    );
-}
-
-OutputFormat parse_format(std::string value) {
-    value = lowercase(std::move(value));
-
-    if (value == "table" || value == "text") {
-        return OutputFormat::TABLE;
-    }
-
-    if (value == "json") {
-        return OutputFormat::JSON;
-    }
-
-    if (value == "jsonl") {
-        return OutputFormat::JSONL;
-    }
-
-    throw std::runtime_error(
-        "Format must be table, json, or jsonl"
-    );
-}
-
-void print_help(const char* program) {
-    std::cout
-        << "Usage: " << program << " [options]\n\n"
-        << "Options:\n"
-        << "  --once                  Read connections once and exit\n"
-        << "  --watch <seconds>       Watch continuously at the given interval\n"
-        << "  --interval <seconds>    Alias for --watch\n"
-        << "  --protocol <value>      tcp, tcp6, or all\n"
-        << "  --state <state>         Filter by TCP state\n"
-        << "  --filter-state <state>  Alias for --state\n"
-        << "  --ip <address>          Filter by local or peer address\n"
-        << "  --filter-ip <address>   Alias for --ip\n"
-        << "  --port <port>           Filter by local or peer port\n"
-        << "  --filter-port <port>    Alias for --port\n"
-        << "  --format <format>       table, json, or jsonl\n"
-        << "  --output-format <fmt>   Alias for --format\n"
-        << "  --no-color              Disable terminal colors\n"
-        << "  --help                   Show this help\n";
-}
-
-Options parse_arguments(
-    int argc,
-    char* argv[]
-) {
-    Options options;
-
-    for (int i = 1; i < argc; ++i) {
-        const std::string argument = argv[i];
-
-        if (
-            argument == "--help" ||
-            argument == "-h"
-        ) {
-            print_help(argv[0]);
-            std::exit(EXIT_SUCCESS);
-        }
-
-        if (argument == "--once") {
-            options.once = true;
-            continue;
-        }
-
-        if (argument == "--no-color") {
-            options.no_color = true;
-            continue;
-        }
-
-        if (
-            argument == "--watch" ||
-            argument == "--interval"
-        ) {
-            options.interval = parse_positive_int(
-                require_value(
-                    argc,
-                    argv,
-                    i,
-                    argument
-                ),
-                "interval"
-            );
-            options.once = false;
-            continue;
-        }
-
-        if (argument == "--protocol") {
-            options.protocol = parse_protocol(
-                require_value(
-                    argc,
-                    argv,
-                    i,
-                    argument
-                )
-            );
-            continue;
-        }
-
-        if (
-            argument == "--state" ||
-            argument == "--filter-state"
-        ) {
-            auto state = uppercase(
-                require_value(
-                    argc,
-                    argv,
-                    i,
-                    argument
-                )
-            );
-
-            if (!valid_tcp_state(state)) {
-                throw std::runtime_error(
-                    "Unknown TCP state: " + state
-                );
-            }
-
-            options.filter_state =
-                std::move(state);
-
-            continue;
-        }
-
-        if (
-            argument == "--ip" ||
-            argument == "--filter-ip"
-        ) {
-            options.filter_ip =
-                require_value(
-                    argc,
-                    argv,
-                    i,
-                    argument
-                );
-            continue;
-        }
-
-        if (
-            argument == "--port" ||
-            argument == "--filter-port"
-        ) {
-            options.filter_port =
-                parse_cli_port(
-                    require_value(
-                        argc,
-                        argv,
-                        i,
-                        argument
-                    )
-                );
-            continue;
-        }
-
-        if (
-            argument == "--format" ||
-            argument == "--output-format"
-        ) {
-            options.format =
-                parse_format(
-                    require_value(
-                        argc,
-                        argv,
-                        i,
-                        argument
-                    )
-                );
-            continue;
-        }
-
-        throw std::runtime_error(
-            "Unknown option: " + argument
-        );
-    }
-
-    return options;
 }
 
 struct AdvancedOptions {
@@ -1133,6 +418,10 @@ struct AdvancedOptions {
     bool case_sensitive = false;
     bool ignore_permission_errors = true;
     int interval_ms = 2000;
+    int max_records = 50000;
+    int max_descriptors = 100000;
+    int scan_budget_ms = 500;
+    bool observatory = false;
     int count = 0;
     int limit = 0;
     int top = 10;
@@ -1216,6 +505,9 @@ struct AdvancedSnapshot {
     std::string captured_at;
     std::chrono::steady_clock::time_point monotonic_at;
     std::size_t index = 0;
+    std::set<std::string> complete_tables;
+    bool owners_partial = false;
+    std::size_t expected_tables = 0;
 };
 
 struct AdvancedDelta {
@@ -1472,11 +764,11 @@ bool advanced_filter(const AdvancedRecord& record, const AdvancedOptions& opt) {
     if (opt.min_port >= 0 && c.local_port < opt.min_port && c.peer_port < opt.min_port) return false;
     if (opt.max_port >= 0 && c.local_port > opt.max_port && c.peer_port > opt.max_port) return false;
     if (!advanced_contains(c.state, opt.filter_state, opt.case_sensitive)) return false;
-    if (!advanced_contains(c.protocol, opt.filter_protocol, opt.case_sensitive)) return false;
+    if (!opt.filter_protocol.empty() && opt.filter_protocol != "all" && c.protocol != opt.filter_protocol) return false;
     if (!advanced_contains(record.family, opt.filter_family, opt.case_sensitive)) return false;
     if (!opt.filter_ip.empty() &&
-        !advanced_contains(c.local_address, opt.filter_ip, opt.case_sensitive) &&
-        !advanced_contains(c.peer_address, opt.filter_ip, opt.case_sensitive)) return false;
+        c.local_address != opt.filter_ip &&
+        c.peer_address != opt.filter_ip) return false;
     if (!advanced_contains(c.local_address, opt.filter_local, opt.case_sensitive)) return false;
     if (!advanced_contains(c.peer_address, opt.filter_remote, opt.case_sensitive)) return false;
     if (!opt.filter_port.empty() &&
@@ -1509,6 +801,7 @@ std::unordered_map<std::uint64_t, std::vector<int>> advanced_owners(
 ) {
     namespace fs = std::filesystem;
     std::unordered_map<std::uint64_t, std::vector<int>> owners;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(opt.scan_budget_ms);
     std::error_code ec;
     fs::directory_iterator it(
         opt.proc_root,
@@ -1533,6 +826,7 @@ std::unordered_map<std::uint64_t, std::vector<int>> advanced_owners(
         const int pid = *pid_value;
         if (opt.min_pid >= 0 && pid < opt.min_pid) continue;
         if (opt.max_pid >= 0 && pid > opt.max_pid) continue;
+        if (std::chrono::steady_clock::now() >= deadline) break;
         if (++counters.scanned_processes > static_cast<unsigned>(opt.max_scan_pids)) break;
         const auto fd_path = it->path() / "fd";
         std::error_code fd_error;
@@ -1551,6 +845,8 @@ std::unordered_map<std::uint64_t, std::vector<int>> advanced_owners(
                 fd_error.clear();
                 continue;
             }
+            if (counters.scanned_descriptors >= static_cast<unsigned>(opt.max_descriptors) ||
+                std::chrono::steady_clock::now() >= deadline) return owners;
             ++counters.scanned_descriptors;
             std::error_code link_error;
             const auto link = fs::read_symlink(fd_it->path(), link_error);
@@ -1600,7 +896,7 @@ void advanced_enrich(
     if (process == process_cache.end()) {
         const auto prefix = opt.proc_root + "/" + std::to_string(pid) + "/";
         const auto name = advanced_trim(advanced_read_first_line(prefix + "comm"));
-        const auto command = advanced_read_command(prefix + "cmdline");
+        const auto command = (opt.show_command || !opt.filter_command.empty()) ? advanced_read_command(prefix + "cmdline") : std::string{};
         process = process_cache.emplace(pid, std::make_pair(name, command)).first;
     }
     record.process_name = process->second.first;
@@ -1620,6 +916,7 @@ AdvancedSnapshot advanced_capture(const AdvancedOptions& opt) {
         if (opt.show_ipv4) protocols.emplace_back("udp");
         if (opt.show_ipv6) protocols.emplace_back("udp6");
     }
+    snapshot.expected_tables = protocols.size();
     for (const auto& protocol : protocols) {
         std::ifstream file(opt.proc_root + "/net/" + protocol);
         if (!file) {
@@ -1632,16 +929,20 @@ AdvancedSnapshot advanced_capture(const AdvancedOptions& opt) {
         ++snapshot.counters.opened_files;
         std::string line;
         std::getline(file, line);
+        bool complete = true;
         while (std::getline(file, line)) {
+            if (snapshot.records.size() >= static_cast<unsigned>(opt.max_records)) { complete = false; break; }
             ++snapshot.counters.scanned_lines;
             auto parsed = advanced_parse_socket(line, protocol);
             if (!parsed) {
+                complete = false;
                 ++snapshot.counters.malformed_lines;
                 continue;
             }
             ++snapshot.counters.parsed_lines;
             snapshot.records.push_back(std::move(*parsed));
         }
+        if (complete && !file.bad()) snapshot.complete_tables.insert(protocol);
     }
     const bool needs_owners = opt.resolve_process || opt.show_process ||
         opt.show_command || !opt.filter_pid.empty() ||
@@ -1700,6 +1001,7 @@ AdvancedDelta advanced_compare(
     for (const auto& record : current.records) {
         new_records[advanced_key(record)] = &record;
         const auto found = old_records.find(advanced_key(record));
+        if (!previous.complete_tables.count(record.connection.protocol) || !current.complete_tables.count(record.connection.protocol)) continue;
         if (found == old_records.end()) {
             auto created = record;
             created.event = "created";
@@ -1715,6 +1017,7 @@ AdvancedDelta advanced_compare(
         }
     }
     for (const auto& record : previous.records) {
+        if (!previous.complete_tables.count(record.connection.protocol) || !current.complete_tables.count(record.connection.protocol)) continue;
         if (new_records.find(advanced_key(record)) == new_records.end()) {
             auto removed = record;
             removed.event = "removed";
@@ -1835,7 +1138,9 @@ std::string advanced_json_record(const AdvancedRecord& record) {
     return out.str();
 }
 
-std::string advanced_short(const std::string& value, std::size_t width) {
+std::string advanced_short(const std::string& raw, std::size_t width) {
+    std::string value = raw;
+    for (auto& c : value) if (static_cast<unsigned char>(c) < 32 || static_cast<unsigned char>(c) >= 127) c = '?';
     if (value.size() <= width) return value;
     if (width < 4) return value.substr(0, width);
     return value.substr(0, width - 3) + "...";
@@ -2022,6 +1327,61 @@ std::string advanced_statistics(
     return out.str();
 }
 
+std::string observatory(const AdvancedSnapshot& snapshot, const AdvancedOptions& opt) {
+    const bool color = opt.color && isatty(STDOUT_FILENO) && opt.output_path.empty();
+    const std::string cyan = color ? "\033[38;2;103;232;249m" : "";
+    const std::string violet = color ? "\033[38;2;196;181;253m" : "";
+    const std::string reset = color ? "\033[0m" : "";
+    struct winsize size{};
+    int width = 80;
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &size) == 0 && size.ws_col > 0) {
+        width = std::clamp<int>(size.ws_col, 40, 160);
+    }
+    std::ostringstream out;
+    if (color && !opt.once) out << "\033[2J\033[H";
+    out << cyan << "N E T  /  A D M I N  3.0" << reset << '\n';
+    out << "Transport observatory  |  " << snapshot.captured_at << '\n';
+    out << std::string(width, '-') << '\n';
+    std::uint64_t tx = 0, rx = 0;
+    std::size_t listeners = 0, wildcard = 0;
+    for (const auto& r : snapshot.records) {
+        tx += r.tx_queue;
+        rx += r.rx_queue;
+        if (r.connection.state == "LISTEN") {
+            ++listeners;
+            if (advanced_unspecified(r.connection.local_address)) ++wildcard;
+        }
+    }
+    out << "Sockets " << snapshot.records.size() << "   Listeners " << listeners
+        << "   Wildcard " << wildcard << '\n';
+    out << "Queue units TX " << tx << " / RX " << rx << '\n';
+    out << "Tables " << snapshot.complete_tables.size() << '/' << snapshot.expected_tables << '\n';
+    const auto counts = advanced_count_by(snapshot.records, "state");
+    for (const auto& [state, count] : counts) {
+        const auto bar = snapshot.records.empty() ? 0 : count * (width - 25) / snapshot.records.size();
+        out << std::left << std::setw(15) << state << violet << std::string(bar, '=') << reset << ' ' << count << '\n';
+    }
+    const int height = 13;
+    const int cols = width - 2;
+    std::vector<std::string> canvas(height, std::string(cols, ' '));
+    const int cx = cols / 2, cy = height / 2;
+    canvas[cy][cx] = '@';
+    for (const auto& r : snapshot.records) {
+        const auto hash = std::hash<std::string>{}(r.identity);
+        const double angle = (hash % 6283) / 1000.0;
+        const double radius = 0.35 + (hash % 65) / 100.0;
+        const int x = cx + static_cast<int>(std::cos(angle) * radius * (cx - 1));
+        const int y = cy + static_cast<int>(std::sin(angle) * radius * (cy - 1));
+        if (x == cx && y == cy) continue;
+        canvas[y][x] = r.connection.state == "LISTEN" ? '+' : '*';
+    }
+    out << cyan << "Socket constellation" << reset << '\n';
+    for (const auto& line : canvas) out << violet << line << reset << '\n';
+    out << "@ host   + listener   * socket (hash-positioned, collisions possible)\n";
+    out << advanced_summary_section(snapshot.records, "remote", std::min(opt.top, 5));
+    return out.str();
+}
+
 std::string advanced_render(
     const std::vector<AdvancedRecord>& records,
     const AdvancedSnapshot& snapshot,
@@ -2030,8 +1390,10 @@ std::string advanced_render(
 ) {
     std::string result;
     if (!opt.quiet) {
+        if (opt.observatory && opt.format == "table") return observatory(snapshot, opt);
         if (opt.format == "json") {
             result = advanced_json(records, snapshot.captured_at, false);
+            result.insert(1, "\"complete\":" + std::string(snapshot.complete_tables.size() == snapshot.expected_tables ? "true" : "false") + ",");
         } else if (opt.format == "jsonl") {
             result = advanced_json(records, snapshot.captured_at, true);
         } else if (opt.format == "csv") {
@@ -2047,10 +1409,13 @@ std::string advanced_render(
 }
 
 void advanced_help(const char* program) {
-    std::cout << "Usage: " << program << " --advanced [options]\n\n";
+    std::cout << "Usage: " << program << " [options]\n\n";
     std::cout << "Monitoring:\n";
+    std::cout << "  --observatory              Render socket constellation\n";
+    std::cout << "  --max-records N            Cap collected sockets\n";
+    std::cout << "  --max-descriptors N        Cap descriptor scans\n";
     std::cout << "  --once                     Capture one snapshot\n";
-    std::cout << "  --watch MS                 Capture repeatedly every MS milliseconds\n";
+    std::cout << "  --watch N                 Capture repeatedly every N seconds\n";
     std::cout << "  --count N                  Stop after N snapshots\n";
     std::cout << "  --changes                  Show connection lifecycle changes\n";
     std::cout << "  --delta-only               Suppress first full snapshot\n";
@@ -2128,12 +1493,29 @@ int advanced_required_int(const std::string& value, const std::string& name) {
     return *parsed;
 }
 
+std::string require_value(
+    int argc,
+    char* argv[],
+    int& index,
+    const std::string& option
+) {
+    if (index + 1 >= argc) {
+        throw std::runtime_error(
+            "Missing value for " + option
+        );
+    }
+
+    return argv[++index];
+}
+
 AdvancedOptions advanced_parse(int argc, char* argv[]) {
     AdvancedOptions opt;
     opt.once = true;
     for (int i = 1; i < argc; ++i) {
         const std::string argument = argv[i];
         if (argument == "--advanced") continue;
+        if (argument == "--no-color") { opt.color = false; continue; }
+        if (argument == "--observatory") { opt.observatory = true; continue; }
         if (argument == "--help" || argument == "-h") {
             advanced_help(argv[0]);
             std::exit(EXIT_SUCCESS);
@@ -2174,10 +1556,16 @@ AdvancedOptions advanced_parse(int argc, char* argv[]) {
         if (argument == "--summary-port") { opt.show_port_summary = true; opt.statistics = true; continue; }
         if (argument == "--strict") { opt.strict = true; continue; }
         const auto value = require_value(argc, argv, i, argument);
-        if (argument == "--watch") {
-            opt.interval_ms = advanced_required_int(value, "watch");
+        if (argument == "--watch" || argument == "--interval") {
+            const auto seconds = advanced_required_int(value, "watch");
+            if (seconds < 1 || seconds > 3600) throw std::runtime_error("watch: 1..3600 seconds");
+            opt.interval_ms = seconds * 1000;
             if (opt.interval_ms < 100) throw std::runtime_error("--watch must be at least 100 ms");
             opt.once = false;
+        } else if (argument == "--max-records") {
+            opt.max_records = advanced_required_int(value, "max-records");
+        } else if (argument == "--max-descriptors") {
+            opt.max_descriptors = advanced_required_int(value, "max-descriptors");
         } else if (argument == "--count") {
             opt.count = advanced_required_int(value, "count");
         } else if (argument == "--limit") {
@@ -2207,7 +1595,9 @@ AdvancedOptions advanced_parse(int argc, char* argv[]) {
         } else if (argument == "--remote") {
             opt.filter_remote = value;
         } else if (argument == "--port") {
-            opt.filter_port = std::to_string(advanced_required_int(value, "port"));
+            const auto port = advanced_required_int(value, "port");
+            if (port > 65535) throw std::runtime_error("Port out of range");
+            opt.filter_port = std::to_string(port);
         } else if (argument == "--protocol") {
             opt.filter_protocol = value;
         } else if (argument == "--family") {
@@ -2217,7 +1607,9 @@ AdvancedOptions advanced_parse(int argc, char* argv[]) {
         } else if (argument == "--uid") {
             opt.filter_uid = std::to_string(advanced_required_int(value, "uid"));
         } else if (argument == "--inode") {
-            opt.filter_inode = std::to_string(advanced_required_int(value, "inode"));
+            const auto inode = advanced_number(value);
+            if (!inode) throw std::runtime_error("Invalid inode");
+            opt.filter_inode = std::to_string(*inode);
         } else if (argument == "--user") {
             opt.filter_user = value;
         } else if (argument == "--process-name") {
@@ -2241,6 +1633,17 @@ AdvancedOptions advanced_parse(int argc, char* argv[]) {
     if (opt.format != "table" && opt.format != "json" &&
         opt.format != "jsonl" && opt.format != "csv") {
         throw std::runtime_error("Invalid output format: " + opt.format);
+    }
+    if (opt.max_records < 1 || opt.max_records > 500000 || opt.max_descriptors < 1 || opt.max_descriptors > 1000000) throw std::runtime_error("Invalid collection budget");
+    if (opt.format == "json" && !opt.once) throw std::runtime_error("Use JSONL for watch mode");
+    if (!opt.filter_protocol.empty() && !std::set<std::string>{"all","tcp","tcp6","udp","udp6"}.count(opt.filter_protocol)) throw std::runtime_error("Invalid protocol");
+    if (!opt.filter_ip.empty()) {
+        std::array<unsigned char,16> address{};
+        char buffer[INET6_ADDRSTRLEN]{};
+        int family = opt.filter_ip.find(':') == std::string::npos ? AF_INET : AF_INET6;
+        if (inet_pton(family,opt.filter_ip.c_str(),address.data()) != 1) throw std::runtime_error("Invalid IP");
+        inet_ntop(family,address.data(),buffer,sizeof(buffer));
+        opt.filter_ip = buffer;
     }
     if (opt.changes && opt.once) {
         throw std::runtime_error("--changes requires --watch or --count with --watch");
@@ -2305,34 +1708,12 @@ int advanced_main(int argc, char* argv[]) {
 }
 
 int main(int argc, char* argv[]) {
-#ifndef __linux__
-    std::cerr
-        << "Error: this program requires Linux.\n";
-    return EXIT_FAILURE;
-#else
     try {
         std::signal(SIGINT, signal_handler);
         std::signal(SIGTERM, signal_handler);
-
-        for (int i = 1; i < argc; ++i) {
-            if (std::string_view(argv[i]) == "--advanced") {
-                return advanced_main(argc, argv);
-            }
-        }
-        const auto options =
-            parse_arguments(argc, argv);
-
-        run(options);
-
-        return EXIT_SUCCESS;
+        return advanced_main(argc, argv);
     } catch (const std::exception& error) {
-        std::cerr
-            << "Error: "
-            << error.what()
-            << '\n'
-            << "Run with --help for usage information.\n";
-
+        std::cerr << "Error: " << error.what() << '\n';
         return EXIT_FAILURE;
     }
-#endif
 }
