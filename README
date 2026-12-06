@@ -1,21 +1,24 @@
-# net-admin
-A C++ tool to monitor TCP connections (IPv4 & IPv6) on Linux.
+# Net Admin 3.0
 
-## Installation on Fedora
-Install dependencies:
+Read-only Linux transport observatory. C++20, no third-party libraries. GPL-3.0-only.
 
-sudo dnf install gcc-c++ fmt-devel nlohmann-json-devel
+## Build
 
+    g++ -std=c++20 -O2 -Wall -Wextra -Wpedantic main.cpp -o net-admin
 
-Compile: 
-g++ -std=c++17 -O2 -Wall -Wextra -Wpedantic -o net-admin net-admin.cpp
+## Usage
 
-Chmod if needed:
-chmod +x net-admin
+    ./net-admin --once
+    ./net-admin --observatory --watch 2
+    ./net-admin --process --statistics
+    ./net-admin --protocol udp --format json
+    ./net-admin --changes --watch 2 --count 5 --format jsonl
+    ./net-admin --help
 
+The unified engine defaults to one snapshot and includes TCP and UDP. Watch intervals are seconds, including when using the legacy --advanced alias. JSON is single-snapshot only; use JSONL for repeated collection. The observatory displays a hash-positioned socket constellation, not geographic topology. Queue counters are raw kernel units and should not be interpreted as uniform byte counts across protocols.
 
-Usage:
-net-admin [--interval <seconds>] [--filter-state <state>] [--filter-ip <ip>] [--filter-port <port>] [--output-format <text|json>]
+Process scanning is optional and bounded by PID, descriptor and cooperative elapsed-time limits. Command-line collection is opt-in. Process attribution remains best effort and can race with process exit or PID reuse. Procfs tables are not captured atomically. Incomplete protocol tables are excluded from lifecycle comparisons. JSON includes a socket-table completeness flag; JSONL and CSV do not include this flag. Output files are directly written, not atomically replaced. Netlink, full CIDR filtering, lifetime history and Prometheus are not implemented. The source is shorter than the requested 2500-line minimum after consolidation.
 
-Example:
-sudo net-admin --interval 5 --filter-state ESTABLISHED --filter-ip 127.0.0.1
+## Tests
+
+    python3 test_cli.py ./net-admin
